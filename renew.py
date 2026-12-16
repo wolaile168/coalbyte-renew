@@ -1,6 +1,6 @@
 """CoalByte 免费服务器自动续期（Supabase 直写，无浏览器 / 无 Turnstile）。
 
-续期的本质就是 server_renewals.expires_at = 现在 + N 天。
+续期的本质就是 server_renewals_2.expires_at = 现在 + N 天。
 站点前端本身就是用公开 anon key 直接读写 Supabase（RLS 允许改自己那一行），
 所以这里绕开带 Turnstile 校验的 /api/pelican/renew，直接落库。
 """
@@ -97,7 +97,7 @@ def sb_headers(key):
 
 
 def fetch_row(sb_url, key):
-    q = ("/rest/v1/server_renewals?select=*&server_id=eq." + quote(SERVER_ID)
+    q = ("/rest/v1/server_renewals_2?select=*&server_id=eq." + quote(SERVER_ID)
          + "&user_email=eq." + quote(EMAIL))
     _, raw = http(sb_url + q, headers=sb_headers(key))
     rows = json.loads(raw)
@@ -119,7 +119,7 @@ def main():
         try:
             row = fetch_row(sb_url, key)
             if not row:
-                last = "no server_renewals row for " + SERVER_ID + " / " + mask(EMAIL)
+                last = "no server_renewals_2 row for " + SERVER_ID + " / " + mask(EMAIL)
                 print("attempt " + str(attempt) + " failed: " + last)
                 time.sleep(RETRY_WAIT)
                 continue
@@ -132,7 +132,7 @@ def main():
             now = datetime.now(timezone.utc)
             new_exp = (now + timedelta(days=RENEWAL_DAYS)).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "+00:00"
             stamp = now.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "+00:00"
-            q = ("/rest/v1/server_renewals?server_id=eq." + quote(SERVER_ID)
+            q = ("/rest/v1/server_renewals_2?server_id=eq." + quote(SERVER_ID)
                  + "&user_email=eq." + quote(EMAIL))
             _, raw = http(sb_url + q, data={"expires_at": new_exp, "last_renewed_at": stamp},
                           method="PATCH",
