@@ -1,32 +1,41 @@
-"""CoalByte 免费服务器自动续期（Supabase 直写，无浏览器 / 无 Turnstile）。
+"""CoalByte 免费服务器续期（后端接口版）。
 
-续期的本质就是 server_renewals_2.expires_at = 现在 + N 天。
-站点前端本身就是用公开 anon key 直接读写 Supabase（RLS 允许改自己那一行），
-所以这里绕开带 Turnstile 校验的 /api/pelican/renew，直接落库。
+2026-12-17 核实：前端续期走 POST /api/pelican/renew
+{serverId, email, serverType, turnstileToken}，需登录会话 access_token，
+扣 25 credits；面板到期读 GET /api/pelican/server?id=&email= 的
+server.renewal.expiresAt。旧脚本直写 Supabase server_renewals_2.expires_at
+写入成功但后端不认（面板到期不变），已废弃，不要再直写那张表。
+
+用法：
+  只读核对后端到期：CB_SERVER_ID=2d89305a CB_EMAIL=... python3 gx_renew.py --check
+  脚本赚积分：CB_EMAIL=... CB_PASSWORD=... python3 gx_renew.py --earn
+    （或给 CB_ACCESS_TOKEN；走 /api/quests/status + /api/quests/claim
+     {action:checkin|quest|tier,id}，Bearer 会话鉴权，无 Turnstile。
+     2026-12-17 前端 bundle 核实。只领 status 里 claimable 的项。）
+  真续期：另需 CB_ACCESS_TOKEN（或 CB_PASSWORD 登录）和 CB_TURNSTILE_TOKEN
+  （面板过 Turnstile 后的一次性 token，5 分钟内单次有效、绑域名，
+   不能复用/伪造），缺任一直接失败汇报，不假报成功。
 """
 
 import json
 import os
-import re
 import sys
-import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 
 BASE = "https://coalbyte.com"
-PAGE_PATH = "/en/dashboard/server"
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:161.0) Gecko/20100101 Firefox/161.0"
 SERVER_ID = os.environ.get("CB_SERVER_ID", "")
 EMAIL = os.environ.get("CB_EMAIL", "")
-SB_URL = os.environ.get("CB_SUPABASE_URL", "")
-SB_KEY = os.environ.get("CB_SUPABASE_KEY", "")
-RENEWAL_DAYS = int(os.environ.get("CB_RENEWAL_DAYS", "5"))
+SERVER_TYPE = os.environ.get("CB_SERVER_TYPE", "generic")
+ACCESS_TOKEN = os.environ.get("CB_ACCESS_TOKEN", "")
+PASSWORD = os.environ.get("CB_PASSWORD", "")
+REFRESH_TOKEN = os.environ.get("CB_REFRESH_TOKEN", "")
+TURNSTILE_TOKEN = os.environ.get("CB_TURNSTILE_TOKEN", "")
 TG_TOKEN = os.environ.get("TG_BOT_TOKEN", "")
 TG_CHAT = os.environ.get("TG_CHAT_ID", "")
-RETRIES = 3
-RETRY_WAIT = 15
 BJ = timezone(timedelta(hours=8))
 
 
@@ -44,19 +53,12 @@ def tg_send(text):
 
 
 def mask(email):
-    if len(email) <= 2:
-        return email
-    return email[0] + "****" + email[-1]
+    return email[0] + "****" + email[-1] if len(email) > 2 else email
 
 
-def fmt_remaining(seconds):
-    days = int(seconds) // 86400
-    hours = (int(seconds) % 86400) // 3600
-    return str(days) + "j " + str(hours) + "h"
-
-
-def http(url, data=None, method=None, headers=None, timeout=30):
-    hdrs = {"User-Agent": UA, "Accept": "*/*", "Accept-Language": "en-US,en;q=0.9"}
+def http(url, data=None, headers=None, timeout=30):
+    hdrs = {"User-Agent": UA, "Accept": "application/json",
+            "Accept-Language": "en-US,en;q=0.9", "X-CoalByte-Lang": "en"}
     if headers:
         hdrs.update(headers)
     body = None
@@ -64,115 +66,193 @@ def http(url, data=None, method=None, headers=None, timeout=30):
         body = json.dumps(data).encode()
         hdrs["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=body, headers=hdrs,
-                                 method=method or ("POST" if body else "GET"))
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.status, r.read().decode("utf-8", "replace")
+                                 method="POST" if body else "GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as ex:
+        return ex.code, ex.read().decode("utf-8", "replace")
 
 
-def discover_supabase():
-    """anon key 是前端 bundle 里的公开值，运行时现抓，站点换 key 也能跟上。"""
-    if SB_URL and SB_KEY:
-        return SB_URL, SB_KEY
-    _, html = http(BASE + PAGE_PATH)
-    chunks = re.findall(r'/_next/static/chunks/[^"\\\s]+\.js', html)
-    for chunk in chunks:
+def supabase_config():
+    """从前端 bundle 现抓 Supabase URL + anon key（不落盘、不打印）。"""
+    import re
+    code, html = http(BASE + "/en/dashboard")
+    chunks = re.findall(r"/_next/static/chunks/[^\"']+\.js", html)
+    for ch in chunks:
         try:
-            _, js = http(BASE + chunk)
+            _, js = http(BASE + ch)
         except Exception:
             continue
-        m = re.search(
-            r'https://([a-z0-9]{15,})\.supabase\.co"\s*,\s*"(eyJ[A-Za-z0-9_\-\.]{80,})"', js)
-        if m:
-            return "https://" + m.group(1) + ".supabase.co", m.group(2)
-    return "", ""
+        m = re.search(r"https://[a-z0-9]+\.supabase\.co", js)
+        k = re.search(r"eyJ[A-Za-z0-9_.-]{50,}", js)
+        if m and k:
+            return m.group(0), k.group(0)
+    raise RuntimeError("supabase config not found in frontend bundle")
 
 
-def sb_headers(key):
-    return {
-        "apikey": key,
-        "Authorization": "Bearer " + key,
-        "Accept": "application/json",
-        "Content-Type": "application/json",
-    }
+def login():
+    """返回 access_token：优先现成 token，其次 refresh，最后密码登录。"""
+    if ACCESS_TOKEN:
+        return ACCESS_TOKEN
+    if not REFRESH_TOKEN and not PASSWORD:
+        raise RuntimeError("missing CB_ACCESS_TOKEN/CB_REFRESH_TOKEN/CB_PASSWORD")
+    sb, anon = supabase_config()
+    grant = "refresh_token" if REFRESH_TOKEN else "password"
+    payload = ({"refresh_token": REFRESH_TOKEN} if REFRESH_TOKEN
+               else {"email": EMAIL, "password": PASSWORD})
+    code, raw = http(sb + "/auth/v1/token?grant_type=" + grant, data=payload,
+                     headers={"apikey": anon})
+    try:
+        resp = json.loads(raw) if raw.strip() else {}
+    except Exception:
+        resp = {}
+    tok = resp.get("access_token") or ""
+    if code != 200 or not tok:
+        raise RuntimeError("login HTTP " + str(code) + " "
+                           + str(resp.get("error_description")
+                                 or resp.get("msg") or raw[:160]))
+    return tok
 
 
-def fetch_row(sb_url, key):
-    q = ("/rest/v1/server_renewals_2?select=*&server_id=eq." + quote(SERVER_ID)
-         + "&user_email=eq." + quote(EMAIL))
-    _, raw = http(sb_url + q, headers=sb_headers(key))
-    rows = json.loads(raw)
-    return rows[0] if rows else None
+def api(path, token, data=None):
+    code, raw = http(BASE + path, data=data,
+                     headers={"Authorization": "Bearer " + token})
+    try:
+        resp = json.loads(raw) if raw.strip() else {}
+    except Exception:
+        resp = {}
+    return code, resp, raw
+
+
+def earn(token):
+    """领所有 claimable 积分，返回 (balance, awarded_total)。"""
+    code, st, raw = api("/api/quests/status", token)
+    if code != 200 or not st.get("success"):
+        raise RuntimeError("quests/status HTTP " + str(code) + " "
+                           + str(st.get("error") or raw[:160]))
+    jobs = []
+    checkin = st.get("checkin") or {}
+    if isinstance(checkin, dict) and not checkin.get("checked_in_today"):
+        jobs.append(("checkin", None))
+    for q in st.get("quests") or []:
+        if isinstance(q, dict) and q.get("claimable") and not q.get("claimed"):
+            jobs.append(("quest", q.get("id")))
+    for tr in (st.get("battlepass") or {}).get("tiers") or []:
+        if isinstance(tr, dict) and tr.get("claimable") and not tr.get("claimed"):
+            jobs.append(("tier", str(tr.get("tier"))))
+    awarded = 0
+    for action, qid in jobs:
+        code, resp, raw = api("/api/quests/claim", token,
+                              data={"action": action, "id": qid})
+        got = int(resp.get("credits_awarded") or 0)
+        print("claim " + action + ":" + str(qid) + " HTTP " + str(code)
+              + " awarded=" + str(got)
+              + ("" if resp.get("success")
+                 else " err=" + str(resp.get("error") or raw[:120])))
+        awarded += got
+    code, bal, raw = api("/api/credits/balance", token)
+    balance = bal.get("balance")
+    print("balance=" + str(balance) + " awarded_total=" + str(awarded))
+    return balance, awarded
+
+
+def backend_renewal():
+    """只读：后端认的到期（面板同源）。"""
+    url = (BASE + "/api/pelican/server?id=" + quote(SERVER_ID)
+           + "&email=" + quote(EMAIL))
+    code, raw = http(url)
+    if code != 200:
+        raise RuntimeError("backend server HTTP " + str(code) + " " + raw[:200])
+    server = (json.loads(raw) or {}).get("server") or {}
+    return server, server.get("renewal") or {}
 
 
 def main():
     if not SERVER_ID or not EMAIL:
         print("FAILED CB_SERVER_ID / CB_EMAIL not set")
         return 1
-    sb_url, key = discover_supabase()
-    if not sb_url or not key:
-        print("FAILED cannot discover supabase endpoint")
+    try:
+        server, renewal = backend_renewal()
+    except Exception as ex:
+        print("FAILED backend read: " + str(ex)[:300])
         return 1
-    print("supabase " + sb_url)
+    exp_before = renewal.get("expiresAt") or renewal.get("expires_at") or ""
+    print("backend status=" + str(server.get("status"))
+          + " renewal_status=" + str(renewal.get("status"))
+          + " canRenew=" + str(renewal.get("canRenew"))
+          + " expiresAt=" + str(exp_before)
+          + " remainingSeconds=" + str(renewal.get("remainingSeconds")))
 
-    last = ""
-    for attempt in range(1, RETRIES + 1):
+    if "--check" in sys.argv:
+        print("CHECK ONLY no renewal submitted")
+        return 0
+
+    if "--earn" in sys.argv:
+        now_bj = datetime.now(BJ).strftime("%Y-%m-%d %H:%M:%S")
         try:
-            row = fetch_row(sb_url, key)
-            if not row:
-                last = "no server_renewals_2 row for " + SERVER_ID + " / " + mask(EMAIL)
-                print("attempt " + str(attempt) + " failed: " + last)
-                time.sleep(RETRY_WAIT)
-                continue
-
-            status = row.get("status")
-            if status != "active":
-                print("SKIP status=" + str(status))
-                return 0
-
-            now = datetime.now(timezone.utc)
-            new_exp = (now + timedelta(days=RENEWAL_DAYS)).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "+00:00"
-            stamp = now.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "+00:00"
-            q = ("/rest/v1/server_renewals_2?server_id=eq." + quote(SERVER_ID)
-                 + "&user_email=eq." + quote(EMAIL))
-            _, raw = http(sb_url + q, data={"expires_at": new_exp, "last_renewed_at": stamp},
-                          method="PATCH",
-                          headers=dict(sb_headers(key), Prefer="return=representation"))
-            patched = json.loads(raw) if raw.strip() else []
-            if not patched:
-                last = "PATCH affected 0 rows (RLS denied?)"
-                print("attempt " + str(attempt) + " failed: " + last)
-                time.sleep(RETRY_WAIT)
-                continue
-
-            check = fetch_row(sb_url, key)
-            exp = str(check.get("expires_at", ""))
-            if not exp.startswith(new_exp[:19]):
-                last = "verify mismatch: " + exp
-                print("attempt " + str(attempt) + " failed: " + last)
-                time.sleep(RETRY_WAIT)
-                continue
-
-            remaining = RENEWAL_DAYS * 86400
-            expires_disp = exp[:16].replace("T", " ")
-            now_bj = datetime.now(BJ).strftime("%Y-%m-%d %H:%M:%S")
-            print("OK remaining=" + str(remaining) + " expires=" + exp + " days=" + str(RENEWAL_DAYS))
-            tg_send("✅ CoalByte 续期成功\n⏱️ 过期时间 " + fmt_remaining(remaining)
-                    + "（" + expires_disp + " UTC）\n👤 账号 " + mask(EMAIL)
-                    + "\n⏱️ 运行时间 " + now_bj + "（北京时间）")
-            return 0
-        except urllib.error.HTTPError as ex:
-            last = "HTTP " + str(ex.code) + " " + ex.read().decode("utf-8", "replace")[:200]
+            balance, awarded = earn(login())
         except Exception as ex:
-            last = type(ex).__name__ + " " + str(ex)[:200]
-        print("attempt " + str(attempt) + " failed: " + last)
-        if attempt < RETRIES:
-            time.sleep(RETRY_WAIT)
+            print("FAILED earn: " + str(ex)[:300])
+            tg_send("❌ CoalByte 赚积分失败\n👤 账号 " + mask(EMAIL)
+                    + "\n⏱️ 后端到期 " + str(exp_before)
+                    + "\n⏱️ 运行时间 " + now_bj + "（北京时间）\n🔧 "
+                    + str(ex)[:150])
+            return 1
+        print("EARN ONLY no renewal submitted")
+        tg_send("🪙 CoalByte 赚积分\n💰 余额 " + str(balance)
+                + " credits（本轮 +" + str(awarded) + "）\n⏱️ 后端到期 "
+                + str(exp_before) + "\n👤 账号 " + mask(EMAIL)
+                + "\n⏱️ 运行时间 " + now_bj + "（北京时间）")
+        return 0
 
-    print("FAILED " + last)
     now_bj = datetime.now(BJ).strftime("%Y-%m-%d %H:%M:%S")
-    tg_send("❌ CoalByte 续期失败\n👤 账号 " + mask(EMAIL)
-            + "\n⏱️ 运行时间 " + now_bj + "（北京时间）\n🔧 " + last[:150])
-    return 1
+    token = ""
+    try:
+        token = login()
+    except Exception as ex:
+        print("login failed: " + str(ex)[:200])
+    if not token or not TURNSTILE_TOKEN:
+        last = ("missing login/CB_TURNSTILE_TOKEN; "
+                "backend expiry unchanged " + str(exp_before))
+        print("FAILED " + last)
+        tg_send("❌ CoalByte 续期失败\n👤 账号 " + mask(EMAIL)
+                + "\n⏱️ 运行时间 " + now_bj + "（北京时间）\n🔧 " + last[:150])
+        return 1
+
+    code, raw = http(BASE + "/api/pelican/renew",
+                     data={"serverId": SERVER_ID, "email": EMAIL,
+                           "serverType": SERVER_TYPE,
+                           "turnstileToken": TURNSTILE_TOKEN},
+                     headers={"Authorization": "Bearer " + token})
+    try:
+        resp = json.loads(raw) if raw.strip() else {}
+    except Exception:
+        resp = {}
+    if code != 200 or not resp.get("success"):
+        last = "renew HTTP " + str(code) + " " + str(
+            resp.get("error_en") or resp.get("error") or raw[:200])
+        print("FAILED " + last)
+        tg_send("❌ CoalByte 续期失败\n👤 账号 " + mask(EMAIL)
+                + "\n⏱️ 运行时间 " + now_bj + "（北京时间）\n🔧 " + last[:150])
+        return 1
+
+    _, renewal_after = backend_renewal()
+    exp_after = renewal_after.get("expiresAt") or renewal_after.get("expires_at") or ""
+    if not exp_after or exp_after <= exp_before:
+        last = "renew accepted but backend expiry unchanged " + str(exp_after)
+        print("FAILED " + last)
+        tg_send("❌ CoalByte 续期失败\n👤 账号 " + mask(EMAIL)
+                + "\n⏱️ 运行时间 " + now_bj + "（北京时间）\n🔧 " + last[:150])
+        return 1
+
+    print("OK expires=" + exp_after
+          + " remainingSeconds=" + str(renewal_after.get("remainingSeconds"))
+          + " balance=" + str(resp.get("new_balance")))
+    tg_send("✅ CoalByte 续期成功\n⏱️ 后端到期 " + exp_after
+            + "\n👤 账号 " + mask(EMAIL)
+            + "\n⏱️ 运行时间 " + now_bj + "（北京时间）")
+    return 0
 
 
 if __name__ == "__main__":
