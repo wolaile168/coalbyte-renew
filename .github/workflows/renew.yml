@@ -2,7 +2,8 @@ name: renew
 
 on:
   schedule:
-    - cron: '0 0 */3 * *'
+    # 每天北京时间约 09:21（UTC 01:21）赚积分；GitHub 定时可能延迟
+    - cron: '21 1 * * *'
   workflow_dispatch:
 
 permissions:
@@ -20,13 +21,14 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Run renewal
+      - name: Earn credits
         env:
           CB_SERVER_ID: ${{ secrets.CB_SERVER_ID }}
           CB_EMAIL: ${{ secrets.CB_EMAIL }}
+          CB_PASSWORD: ${{ secrets.CB_PASSWORD }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-        run: python renew.py
+        run: python renew.py --earn
 
       - name: Keep only last run
         if: always()
